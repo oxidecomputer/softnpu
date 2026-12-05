@@ -15,7 +15,13 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use tokio::net::UnixDatagram;
 
-const L2_HEADROOM: usize = 20;
+// Ethernet header, which the sidecar header is inserted after.
+const ETH_HDR_LEN: usize = 14;
+// Sidecar header added to frames from the scrimlet.
+const SIDECAR_HDR_LEN: usize = 24;
+// Receive and frame buffers are the port MTU plus this much: an Ethernet
+// header, an 802.1Q tag and the sidecar header.
+const L2_HEADROOM: usize = ETH_HDR_LEN + 4 + SIDECAR_HDR_LEN;
 
 // Enough RX buffer space to hold ~100 jumbo frames.
 const RX_BUFFER_SIZE: u32 = 0x120000;
@@ -296,10 +302,18 @@ async fn run_ingress_packet_handler(
 }
 
 /// Copy an Ethernet frame from the scrimlet into `frame`, adding a sidecar
-/// header after the Ethernet header. Returns the new frame length.
-fn add_sidecar_header(frame: &mut [u8], msg: &[u8], index: usize) -> usize {
+/// header after the Ethernet header. Returns the new frame length, or `None`
+/// if `msg` is too short to hold an Ethernet header.
+fn add_sidecar_header(
+    frame: &mut [u8],
+    msg: &[u8],
+    index: usize,
+) -> Option<usize> {
     let n = msg.len();
-    frame[..14].clone_from_slice(&msg[..14]);
+    if n < ETH_HDR_LEN {
+        return None;
+    }
+    frame[..ETH_HDR_LEN].clone_from_slice(&msg[..ETH_HDR_LEN]);
     let orig_ethertype = [frame[12], frame[13]];
     frame[12] = 0x09;
     frame[13] = 0x01;
@@ -313,10 +327,13 @@ fn add_sidecar_header(frame: &mut [u8], msg: &[u8], index: usize) -> usize {
     frame[19] = portnum[1];
     frame[20] = orig_ethertype[0];
     frame[21] = orig_ethertype[1];
-    let m = n + 24;
-    // 38 = 14 (eth) + 24 (sidecar)
-    frame[38..m].clone_from_slice(&msg[14..n]);
-    m
+    // The rest of the sidecar header is zero. Frame buffers are reused, so
+    // set it explicitly.
+    frame[22..ETH_HDR_LEN + SIDECAR_HDR_LEN].fill(0);
+    let m = n + SIDECAR_HDR_LEN;
+    frame[ETH_HDR_LEN + SIDECAR_HDR_LEN..m]
+        .clone_from_slice(&msg[ETH_HDR_LEN..n]);
+    Some(m)
 }
 
 async fn run_egress_packet_handler(
@@ -333,16 +350,16 @@ async fn run_egress_packet_handler(
     let mut lens = Vec::with_capacity(RX_BATCH);
     loop {
         recv_batch(dh, &mut bufs, &mut lens, index, &log).await;
-        for ((msg, frame), n) in
-            bufs.iter().zip(frames.iter_mut()).zip(lens.iter_mut())
+        let mut pkts: Vec<packet_in<'_>> = Vec::with_capacity(lens.len());
+        for ((msg, frame), &n) in bufs.iter().zip(frames.iter_mut()).zip(&lens)
         {
-            *n = add_sidecar_header(frame, &msg[..*n], index);
+            match add_sidecar_header(frame, &msg[..n], index) {
+                Some(m) => pkts.push(packet_in::new(&frame[..m])),
+                None => {
+                    debug!(log, "dropping {n} byte runt frame on port {index}")
+                }
+            }
         }
-        let mut pkts: Vec<packet_in<'_>> = frames
-            .iter()
-            .zip(&lens)
-            .map(|(frame, &m)| packet_in::new(&frame[..m]))
-            .collect();
         handle_internal_packets(index + 1, &mut pkts, &switch, pipeline, &log);
     }
 }
@@ -557,5 +574,41 @@ async fn run(log: Logger) -> Result<()> {
         {
             error!(log, "management request failed"; "error" => %e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_header_fits_largest_frame() {
+        // Standard, the dev environment's jumbo MTU, and propolis's maximum.
+        for mtu in [1500, 9000, 9216] {
+            // Largest frame from the scrimlet: Ethernet + 802.1Q tag + MTU.
+            let msg = vec![0xaa; mtu + ETH_HDR_LEN + 4];
+            let mut frame = vec![0xff; mtu + L2_HEADROOM];
+            let m = add_sidecar_header(&mut frame, &msg, 0).unwrap();
+            assert_eq!(m, msg.len() + SIDECAR_HDR_LEN, "mtu {mtu}");
+            assert_eq!(&frame[12..14], &[0x09, 0x01], "mtu {mtu}");
+            assert!(
+                frame[22..ETH_HDR_LEN + SIDECAR_HDR_LEN]
+                    .iter()
+                    .all(|&b| b == 0),
+                "mtu {mtu}"
+            );
+            assert_eq!(
+                &frame[ETH_HDR_LEN + SIDECAR_HDR_LEN..m],
+                &msg[ETH_HDR_LEN..],
+                "mtu {mtu}"
+            );
+        }
+    }
+
+    #[test]
+    fn sidecar_header_rejects_runt() {
+        let mut frame = vec![0; 64];
+        assert_eq!(add_sidecar_header(&mut frame, &[0; 13], 0), None);
+        assert_eq!(add_sidecar_header(&mut frame, &[0; 14], 0), Some(38));
     }
 }
