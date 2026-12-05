@@ -2771,6 +2771,8 @@ dependencies = [
 name = "softnpu"
 version = "0.2.0"
 dependencies = [
+ "dlpi 0.2.0 (git+https://github.com/oxidecomputer/dlpi-sys?branch=main)",
+ "libc",
  "p4rs",
  "serde",
  "serde_json",

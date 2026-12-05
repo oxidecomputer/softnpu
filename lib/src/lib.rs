@@ -13,6 +13,9 @@ use tokio::net::UnixDatagram;
 // Re-export p4rs so consumers can rely on matching types
 pub use p4rs;
 
+#[cfg(feature = "port")]
+pub mod port;
+
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub enum ManagementRequest {
     #[default]
