@@ -15,7 +15,13 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use tokio::net::UnixDatagram;
 
-const L2_HEADROOM: usize = 20;
+// Ethernet header, which the sidecar header is inserted after.
+const ETH_HDR_LEN: usize = 14;
+// Sidecar header added to frames from the scrimlet.
+const SIDECAR_HDR_LEN: usize = 24;
+// Receive and frame buffers are the port MTU plus this much: an Ethernet
+// header, an 802.1Q tag and the sidecar header.
+const L2_HEADROOM: usize = ETH_HDR_LEN + 4 + SIDECAR_HDR_LEN;
 
 // Enough RX buffer space to hold ~100 jumbo frames.
 const RX_BUFFER_SIZE: u32 = 0x120000;
@@ -236,6 +242,42 @@ fn is_timeout(e: &std::io::Error) -> bool {
         .is_some_and(|rc| *rc == dlpi::ResultCode::ETimedout)
 }
 
+/// Most packets a port loop reads at once. The pipeline lock is taken once
+/// per batch instead of once per packet.
+const RX_BATCH: usize = 32;
+
+/// Read a batch of packets from a DLPI link into `bufs`: wait for the first
+/// one, then take whatever else is already queued without waiting. The
+/// length of each packet read goes in `lens`.
+async fn recv_batch(
+    h: DlpiHandle,
+    bufs: &mut [Vec<u8>],
+    lens: &mut Vec<usize>,
+    index: usize,
+    log: &Logger,
+) {
+    lens.clear();
+    let mut src = [0u8; dlpi::sys::DLPI_PHYSADDR_MAX];
+    let mut recvinfo = dlpi_recvinfo_t::default();
+    match recv(h, &mut src, &mut bufs[0][..], &mut recvinfo).await {
+        Ok(n) => lens.push(n),
+        Err(e) => {
+            error!(log, "rx error at index {}: {}", index, e);
+            return;
+        }
+    }
+    for buf in bufs[1..].iter_mut() {
+        match dlpi::recv(h, &mut src, &mut buf[..], 0, Some(&mut recvinfo)) {
+            Ok((_, n)) => lens.push(n),
+            Err(e) if is_timeout(&e) => break, // queue is empty
+            Err(e) => {
+                error!(log, "rx error at index {}: {}", index, e);
+                break;
+            }
+        }
+    }
+}
+
 async fn run_ingress_packet_handler(
     index: usize,
     switch: Switch,
@@ -245,21 +287,53 @@ async fn run_ingress_packet_handler(
     info!(log, "ingress packet handler is running for port {}", index);
     let dh = switch.ports[index].sidecar;
     let mtu = switch.ports[index].mtu + L2_HEADROOM;
+    let mut bufs = vec![vec![0u8; mtu]; RX_BATCH];
+    let mut lens = Vec::with_capacity(RX_BATCH);
     loop {
-        let mut src = [0u8; dlpi::sys::DLPI_PHYSADDR_MAX];
-        let mut msg = vec![0u8; mtu];
-        let mut recvinfo = dlpi_recvinfo_t::default();
-        let n = match recv(dh, &mut src, &mut msg, &mut recvinfo).await {
-            Ok(n) => n,
-            Err(e) => {
-                error!(log, "rx error at index {}: {}", index, e);
-                continue;
-            }
-        };
-
-        let pkt = packet_in::new(&msg[..n]);
-        handle_external_packet(index + 1, pkt, &switch, pipeline, &log).await;
+        recv_batch(dh, &mut bufs, &mut lens, index, &log).await;
+        let mut pkts: Vec<packet_in<'_>> = bufs
+            .iter()
+            .zip(&lens)
+            .map(|(msg, &n)| packet_in::new(&msg[..n]))
+            .collect();
+        handle_external_packets(index + 1, &mut pkts, &switch, pipeline, &log)
+            .await;
     }
+}
+
+/// Copy an Ethernet frame from the scrimlet into `frame`, adding a sidecar
+/// header after the Ethernet header. Returns the new frame length, or `None`
+/// if `msg` is too short to hold an Ethernet header.
+fn add_sidecar_header(
+    frame: &mut [u8],
+    msg: &[u8],
+    index: usize,
+) -> Option<usize> {
+    let n = msg.len();
+    if n < ETH_HDR_LEN {
+        return None;
+    }
+    frame[..ETH_HDR_LEN].clone_from_slice(&msg[..ETH_HDR_LEN]);
+    let orig_ethertype = [frame[12], frame[13]];
+    frame[12] = 0x09;
+    frame[13] = 0x01;
+    // set up sidecar header
+    let portnum = (index as u16 + 1).to_be_bytes();
+    frame[14] = 0; // sc_code = forward from userspace
+    frame[15] = 0; // pad
+    frame[16] = portnum[0];
+    frame[17] = portnum[1];
+    frame[18] = portnum[0];
+    frame[19] = portnum[1];
+    frame[20] = orig_ethertype[0];
+    frame[21] = orig_ethertype[1];
+    // The rest of the sidecar header is zero. Frame buffers are reused, so
+    // set it explicitly.
+    frame[22..ETH_HDR_LEN + SIDECAR_HDR_LEN].fill(0);
+    let m = n + SIDECAR_HDR_LEN;
+    frame[ETH_HDR_LEN + SIDECAR_HDR_LEN..m]
+        .clone_from_slice(&msg[ETH_HDR_LEN..n]);
+    Some(m)
 }
 
 async fn run_egress_packet_handler(
@@ -271,54 +345,39 @@ async fn run_egress_packet_handler(
     info!(log, "egress packet handler is running for port {}", index);
     let dh = switch.ports[index].scrimlet;
     let mtu = switch.ports[index].mtu + L2_HEADROOM;
+    let mut bufs = vec![vec![0u8; mtu]; RX_BATCH];
+    let mut frames = vec![vec![0u8; mtu]; RX_BATCH];
+    let mut lens = Vec::with_capacity(RX_BATCH);
     loop {
-        let mut src = [0u8; dlpi::sys::DLPI_PHYSADDR_MAX];
-        let mut msg = vec![0u8; mtu];
-        let mut recvinfo = dlpi_recvinfo_t::default();
-        let n = match recv(dh, &mut src, &mut msg, &mut recvinfo).await {
-            Ok(n) => n,
-            Err(e) => {
-                error!(log, "rx error at index {}: {}", index, e);
-                continue;
+        recv_batch(dh, &mut bufs, &mut lens, index, &log).await;
+        let mut pkts: Vec<packet_in<'_>> = Vec::with_capacity(lens.len());
+        for ((msg, frame), &n) in bufs.iter().zip(frames.iter_mut()).zip(&lens)
+        {
+            match add_sidecar_header(frame, &msg[..n], index) {
+                Some(m) => pkts.push(packet_in::new(&frame[..m])),
+                None => {
+                    debug!(log, "dropping {n} byte runt frame on port {index}")
+                }
             }
-        };
-        let mut frame = vec![0u8; mtu];
-
-        frame[..14].clone_from_slice(&msg[..14]);
-        let orig_ethertype = [frame[12], frame[13]];
-        frame[12] = 0x09;
-        frame[13] = 0x01;
-        // set up sidecar header
-        let portnum = (index as u16 + 1).to_be_bytes();
-        frame[14] = 0; // sc_code = forward from userspace
-        frame[15] = 0; // pad
-        frame[16] = portnum[0];
-        frame[17] = portnum[1];
-        frame[18] = portnum[0];
-        frame[19] = portnum[1];
-        frame[20] = orig_ethertype[0];
-        frame[21] = orig_ethertype[1];
-        let m = n + 24;
-        // 38 = 14 (eth) + 24 (sidecar)
-        frame[38..m].clone_from_slice(&msg[14..n]);
-
-        let pkt = packet_in::new(&frame[..m]);
-        handle_internal_packet(index + 1, pkt, &switch, pipeline, &log);
+        }
+        handle_internal_packets(index + 1, &mut pkts, &switch, pipeline, &log);
     }
 }
 
-fn handle_internal_packet(
+fn handle_internal_packets(
     index: usize,
-    mut pkt: packet_in<'_>,
+    pkts: &mut [packet_in<'_>],
     switch: &Switch,
     pipeline: &Mutex<Box<dyn Pipeline>>,
     log: &Logger,
 ) {
-    let output = {
+    let outputs: Vec<_> = {
         let mut pl = pipeline.lock().unwrap();
-        pl.process_packet(index as u16, &mut pkt)
+        pkts.iter_mut()
+            .map(|pkt| pl.process_packet(index as u16, pkt))
+            .collect()
     };
-    for (mut out_pkt, port) in output {
+    for (mut out_pkt, port) in outputs.into_iter().flatten() {
         if port == 0 {
             debug!(
                 log,
@@ -330,18 +389,20 @@ fn handle_internal_packet(
     }
 }
 
-async fn handle_external_packet(
+async fn handle_external_packets(
     index: usize,
-    mut pkt: packet_in<'_>,
+    pkts: &mut [packet_in<'_>],
     switch: &Switch,
     pipeline: &Mutex<Box<dyn Pipeline>>,
     log: &Logger,
 ) {
-    let output = {
+    let outputs: Vec<_> = {
         let mut pl = pipeline.lock().unwrap();
-        pl.process_packet(index as u16, &mut pkt)
+        pkts.iter_mut()
+            .map(|pkt| pl.process_packet(index as u16, pkt))
+            .collect()
     };
-    for (mut out_pkt, port) in output {
+    for (mut out_pkt, port) in outputs.into_iter().flatten() {
         // packet is going to CPU port
         if port == 0 {
             handle_packet_to_cpu_port(&mut out_pkt, switch, log).await;
@@ -513,5 +574,41 @@ async fn run(log: Logger) -> Result<()> {
         {
             error!(log, "management request failed"; "error" => %e);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sidecar_header_fits_largest_frame() {
+        // Standard, the dev environment's jumbo MTU, and propolis's maximum.
+        for mtu in [1500, 9000, 9216] {
+            // Largest frame from the scrimlet: Ethernet + 802.1Q tag + MTU.
+            let msg = vec![0xaa; mtu + ETH_HDR_LEN + 4];
+            let mut frame = vec![0xff; mtu + L2_HEADROOM];
+            let m = add_sidecar_header(&mut frame, &msg, 0).unwrap();
+            assert_eq!(m, msg.len() + SIDECAR_HDR_LEN, "mtu {mtu}");
+            assert_eq!(&frame[12..14], &[0x09, 0x01], "mtu {mtu}");
+            assert!(
+                frame[22..ETH_HDR_LEN + SIDECAR_HDR_LEN]
+                    .iter()
+                    .all(|&b| b == 0),
+                "mtu {mtu}"
+            );
+            assert_eq!(
+                &frame[ETH_HDR_LEN + SIDECAR_HDR_LEN..m],
+                &msg[ETH_HDR_LEN..],
+                "mtu {mtu}"
+            );
+        }
+    }
+
+    #[test]
+    fn sidecar_header_rejects_runt() {
+        let mut frame = vec![0; 64];
+        assert_eq!(add_sidecar_header(&mut frame, &[0; 13], 0), None);
+        assert_eq!(add_sidecar_header(&mut frame, &[0; 14], 0), Some(38));
     }
 }
