@@ -24,7 +24,7 @@ name = "npuvm"
 doctest = false
 
 [dependencies]
-softnpu.workspace = true
+softnpu = { workspace = true, features = ["port"] }
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

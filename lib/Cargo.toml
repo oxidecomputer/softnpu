@@ -3,7 +3,14 @@ name = "softnpu"
 version = "0.2.0"
 edition = "2021"
 
+[features]
+# DLPI port setup shared with propolis. Off by default so crates that only use
+# the management types don't link libdlpi.
+port = ["dep:dlpi", "dep:libc"]
+
 [dependencies]
+dlpi = { workspace = true, optional = true }
+libc = { workspace = true, optional = true }
 p4rs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
